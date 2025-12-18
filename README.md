@@ -19,9 +19,5 @@ This project relies on the **SUMO (Simulation of Urban MObility)** suite for roa
 * **Windows:** [Download SUMO](https://sumo.dlr.de/docs/Downloads.php). Add the `bin` folder to your **System Environment Variables**.
 * **Linux:** Run `sudo apt-get install sumo sumo-tools`.
 
-### 2. Python Libraries
-Install the necessary dependencies via pip:
-```bash
-pip install PyQt5 PyQtWebEngine requests sumolib networkx matplotlib reportlab
-3. Run the AppBashpython main.py
-🛠️ Feature BreakdownInteractive Selection: Draw a rectangle on the map to define your search area.Smart Snapping: Markers automatically snap to the nearest valid road junction.Search Cloud (Exploration): Use the "Show Explored Nodes" button to see the "mental map" of the AI as it searches.Live Metrics: Real-time progress bar for Map Downloads -> Net Conversion -> Algorithm Solving.PDF Export: Generates a professional report with path statistics and comparison charts.🧠 Supported AlgorithmsAlgorithmLogic TypeEfficiencyBest Use CaseBFSUninformedLow (Brute Force)Finding the path with the fewest turns.UCSCost-BasedMediumFinding the guaranteed fastest time.*A-Star (A)**Informed (Heuristic)High (Optimal)Fastest route with minimum CPU usage.📄 How to UseDraw a Box: Use the rectangle tool to select your map area.Set Points: Place two markers (Start and Finish).Calculate: Hit the calculate button and watch the progress bar.Compare: Toggle the explored nodes button to compare the search area of BFS vs A*.Report: Click "Save PDF Report" to export your results.⚙️ Technical StackFrontend: PyQt5 & Leaflet.js (JavaScript)Backend: Python 3Graph Processing: NetworkXNetwork Engine: SUMO netconvertData Source: Overpass API (OpenStreetMap)
+## After Installation :
+  Run Shortest_Route_Finder.py and you can also save the results as a pdf file
