@@ -1,47 +1,61 @@
-import sys, os, json, heapq, requests, subprocess
+import sys
+import os
+import json
+import time
+import heapq
+import requests
+import subprocess
 from collections import deque
 
-# Safety check for Linux users
-if sys.platform.startswith('linux'):
-    os.environ["QT_QPA_PLATFORM"] = "xcb"
+# Handle Linux Wayland/Gnome scaling/flicker issues
+os.environ["QT_QPA_PLATFORM"] = "xcb"
 
 try:
     import networkx as nx
     import sumolib
-    import pyproj  
+    import pyproj  # Required for coordinate transformation
     from PyQt5.QtWidgets import *
     from PyQt5.QtCore import *
     from PyQt5.QtWebEngineWidgets import *
+    from PyQt5.QtWebChannel import QWebChannel
     from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
     from matplotlib.figure import Figure
-    # PDF Generation
-    from reportlab.pdfgen import canvas
-    from reportlab.lib.pagesizes import letter
 except ImportError as e:
-    print(f"Missing library: {e}")
+    print(f"Missing library: {e}. Run: pip install PyQt5 PyQtWebEngine requests sumolib networkx matplotlib pyproj")
     sys.exit(1)
 
-# --- Algorithms ---
+# --- Manual Algorithm Implementations ---
+
 def manual_bfs(graph, start, goal):
-    queue = deque([[start]]); visited = {start}; explored = []
+    queue = deque([[start]])
+    visited = {start}
+    count = 0
     while queue:
-        path = queue.popleft(); node = path[-1]; explored.append(node)
-        if node == goal: return path, len(explored), explored
+        path = queue.popleft()
+        node = path[-1]
+        count += 1
+        if node == goal: return path, count
         for n in graph.neighbors(node):
-            if n not in visited: visited.add(n); queue.append(path + [n])
-    return None, 0, []
+            if n not in visited:
+                visited.add(n)
+                queue.append(path + [n])
+    return None, count
 
 def manual_ucs(graph, start, goal):
-    queue = [(0, start, [])]; visited = {}; explored = []
+    queue = [(0, start, [])]
+    visited = {}
+    count = 0
     while queue:
         (cost, node, path) = heapq.heappop(queue)
-        if node in visited and visited[node] <= cost: continue
-        visited[node] = cost; explored.append(node); new_path = path + [node]
-        if node == goal: return new_path, len(explored), explored
-        for n in graph.neighbors(node):
-            w = graph[node][n].get('weight', 1)
-            heapq.heappush(queue, (cost + w, n, new_path))
-    return None, 0, []
+        count += 1
+        if node not in visited or cost < visited[node]:
+            visited[node] = cost
+            new_path = path + [node]
+            if node == goal: return new_path, count
+            for n in graph.neighbors(node):
+                w = graph[node][n].get('weight', 1)
+                heapq.heappush(queue, (cost + w, n, new_path))
+    return None, count
 
 def manual_astar(graph, start, goal, net):
     def h(node_id):
@@ -50,171 +64,244 @@ def manual_astar(graph, start, goal, net):
             n2 = net.getNode(goal).getCoord()
             return ((n1[0]-n2[0])**2 + (n1[1]-n2[1])**2)**0.5 / 13.8
         except: return 0
-    queue = [(h(start), 0, start, [])]; visited = {}; explored = []
+
+    queue = [(0 + h(start), 0, start, [])]
+    visited = {}
+    count = 0
     while queue:
         (f, g, node, path) = heapq.heappop(queue)
-        if node in visited and visited[node] <= g: continue
-        visited[node] = g; explored.append(node); new_path = path + [node]
-        if node == goal: return new_path, len(explored), explored
-        for n in graph.neighbors(node):
-            new_g = g + graph[node][n].get('weight', 1)
-            heapq.heappush(queue, (new_g + h(n), new_g, n, new_path))
-    return None, 0, []
+        count += 1
+        if node not in visited or g < visited[node]:
+            visited[node] = g
+            new_path = path + [node]
+            if node == goal: return new_path, count
+            for n in graph.neighbors(node):
+                new_g = g + graph[node][n].get('weight', 1)
+                heapq.heappush(queue, (new_g + h(n), new_g, n, new_path))
+    return None, count
 
-# --- HTML Map ---
+# --- Leaflet Map HTML ---
+
 MAP_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.7.1/dist/leaflet.css" />
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.css"/>
-    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://unpkg.com/leaflet@1.7.1/dist/leaflet.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.js"></script>
-    <style> body, html, #map { height: 100%; margin: 0; } </style>
+    <style>#map { height: 100vh; width: 100%; }</style>
 </head>
 <body>
     <div id="map"></div>
     <script>
         var map = L.map('map').setView([35.6892, 51.3890], 13);
         L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
-        var drawnItems = new L.FeatureGroup().addTo(map);
-        var pathGroup = new L.FeatureGroup().addTo(map);
-        var exploredGroup = L.layerGroup();
-        L.control.layers(null, {"Paths": pathGroup, "Exploration": exploredGroup}).addTo(map);
-        new L.Control.Draw({draw: {polygon:false, circle:false, circlemarker:false, polyline:false, marker:true, rectangle:true}}).addTo(map);
 
-        var points = [], boundingBox = null, animations = [];
+        var drawnItems = new L.FeatureGroup();
+        map.addLayer(drawnItems);
+        var drawControl = new L.Control.Draw({
+            draw: { polygon: false, circle: false, circlemarker: false, polyline: false, marker: true, rectangle: true }
+        });
+        map.addControl(drawControl);
+
+        var points = [];
+        var boundingBox = null;
+
         map.on(L.Draw.Event.CREATED, function (e) {
-            if (e.layerType === 'rectangle') { if (boundingBox) drawnItems.removeLayer(boundingBox); boundingBox = e.layer; drawnItems.addLayer(e.layer); }
-            else if (e.layerType === 'marker') { if (points.length >= 2) { points.forEach(p => drawnItems.removeLayer(p)); points = []; } points.push(e.layer); drawnItems.addLayer(e.layer); }
+            if (e.layerType === 'rectangle') {
+                if (boundingBox) drawnItems.removeLayer(boundingBox);
+                boundingBox = e.layer;
+                drawnItems.addLayer(e.layer);
+            } else if (e.layerType === 'marker') {
+                if (points.length >= 2) {
+                    points.forEach(p => drawnItems.removeLayer(p));
+                    points = [];
+                }
+                points.push(e.layer);
+                drawnItems.addLayer(e.layer);
+            }
         });
 
         function getMapData() {
-            if (!boundingBox || points.length < 2) return { error: "Draw box and place 2 markers." };
-            return { bbox: { west: boundingBox.getBounds().getWest(), south: boundingBox.getBounds().getSouth(), east: boundingBox.getBounds().getEast(), north: boundingBox.getBounds().getNorth() }, points: points.map(p => [p.getLatLng().lat, p.getLatLng().lng]) };
+            if (!boundingBox) return { error: "Draw a rectangle first." };
+            if (points.length < 2) return { error: "Place Start and End markers." };
+            var b = boundingBox.getBounds();
+            return {
+                bbox: { west: b.getWest(), south: b.getSouth(), east: b.getEast(), north: b.getNorth() },
+                points: points.map(p => [p.getLatLng().lat, p.getLatLng().lng])
+            };
         }
 
-        window.drawResults = function(dataStr) {
-            var data = JSON.parse(dataStr); pathGroup.clearLayers(); exploredGroup.clearLayers(); animations.forEach(clearInterval);
-            if(boundingBox) { drawnItems.removeLayer(boundingBox); boundingBox = null; }
-            var colors = {'BFS': '#3498db', 'UCS': '#2ecc71', 'A*': '#e74c3c'};
-            Object.keys(data).forEach(algo => {
-                var info = data[algo];
-                var poly = L.polyline(info.coords, {color: colors[algo], weight: 6, dashArray: '10, 15'}).addTo(pathGroup);
-                var step = 0; var t = setInterval(() => { poly.setStyle({dashOffset: --step * 2}); }, 50); animations.push(t);
-                info.explored.forEach(c => L.circleMarker(c, {radius: 2, color: colors[algo], fillOpacity: 0.3, stroke: false}).addTo(exploredGroup));
-            });
-            map.fitBounds(pathGroup.getBounds());
+        window.drawPaths = function(paths) {
+            var colors = {'BFS': 'blue', 'UCS': 'green', 'A*': 'red'};
+            for (var algo in paths) {
+                L.polyline(paths[algo], {color: colors[algo], weight: (algo=='A*'?5:2), opacity: 0.6}).addTo(map);
+            }
         };
     </script>
 </body>
 </html>
 """
 
+# --- Worker Thread ---
+
 class MapWorker(QThread):
-    finished = pyqtSignal(str, dict); log = pyqtSignal(str); progress = pyqtSignal(int)
+    finished = pyqtSignal(dict)
+    log = pyqtSignal(str)
+    error = pyqtSignal(str)
 
     def __init__(self, data):
-        super().__init__(); self.data = data
+        super().__init__()
+        self.data = data
 
     def run(self):
+        bbox = self.data['bbox']
+        osm_file = "map.osm"
+        net_file = "map.net.xml"
+
         try:
-            self.progress.emit(10); self.log.emit("Downloading map data from OpenStreetMap...")
-            bbox, osm, net_f = self.data['bbox'], "map.osm", "map.net.xml"
-            q = f"""[out:xml][timeout:30];(way({bbox['south']},{bbox['west']},{bbox['north']},{bbox['east']})["highway"];>;);out body;"""
-            r = requests.post("https://overpass-api.de/api/interpreter", data={'data': q})
-            with open(osm, "w") as f: f.write(r.text)
-            
-            self.progress.emit(40); self.log.emit("Running netconvert (building SUMO network)...")
-            subprocess.run(["netconvert", "--osm-files", osm, "-o", net_f, "--geometry.remove", "true", "--junctions.join", "true"], capture_output=True)
-            
-            self.progress.emit(60); self.log.emit("Analyzing graph structure...")
-            net = sumolib.net.readNet(net_f); G = nx.DiGraph()
-            for e in net.getEdges():
-                s = max(e.getSpeed(), 0.1)
-                G.add_edge(e.getFromNode().getID(), e.getToNode().getID(), weight=e.getLength()/s, speed=s, length=e.getLength())
+            # 1. Download OSM
+            self.log.emit("Downloading road network...")
+            query = f"""[out:xml][timeout:30];(way({bbox['south']},{bbox['west']},{bbox['north']},{bbox['east']})["highway"];>;);out body;"""
+            r = requests.post("https://overpass-api.de/api/interpreter", data={'data': query})
+            if "osm" not in r.text[:100]:
+                self.error.emit("Failed to get OSM data. Check internet or selection size.")
+                return
+            with open(osm_file, "w") as f: f.write(r.text)
 
-            self.progress.emit(75); self.log.emit("Calculating paths (BFS, UCS, A*)...")
-            def snap(pt):
-                x, y = net.convertLonLat2XY(pt[1], pt[0])
-                nb = net.getNeighboringEdges(x, y, 200)
-                return sorted(nb, key=lambda i: i[1])[0][0].getToNode().getID() if nb else min(net.getNodes(), key=lambda n: (n.getCoord()[0]-x)**2 + (n.getCoord()[1]-y)**2).getID()
+            # 2. Convert to SUMO
+            self.log.emit("Building SUMO network...")
+            subprocess.run(["netconvert", "--osm-files", osm_file, "-o", net_file, "--geometry.remove", "true", "--junctions.join", "true"], capture_output=True)
 
-            s_n, e_n = snap(self.data['points'][0]), snap(self.data['points'][1])
-            res = {'BFS': manual_bfs(G, s_n, e_n), 'UCS': manual_ucs(G, s_n, e_n), 'A*': manual_astar(G, s_n, e_n, net)}
+            # 3. Analyze Graph
+            self.log.emit("Analyzing roads and edges...")
+            net = sumolib.net.readNet(net_file)
+            G = nx.DiGraph()
+            for edge in net.getEdges():
+                G.add_edge(edge.getFromNode().getID(), edge.getToNode().getID(), 
+                           weight=edge.getLength()/max(edge.getSpeed(), 0.1), length=edge.getLength())
 
-            map_data, stats = {}, {}
-            for algo, (path, count, explored) in res.items():
+            # 4. Snap Clicks to Nearest Edges
+            pts = self.data['points']
+            s_node = self.get_nearest_edge_node(net, pts[0])
+            e_node = self.get_nearest_edge_node(net, pts[1])
+
+            self.log.emit(f"Routing from nearest edge node: {s_node} to {e_node}")
+
+            results = {
+                'BFS': manual_bfs(G, s_node, e_node),
+                'UCS': manual_ucs(G, s_node, e_node),
+                'A*': manual_astar(G, s_node, e_node, net)
+            }
+
+            output = {}
+            for algo, (path, count) in results.items():
                 if not path: continue
-                map_data[algo] = {"coords": [list(net.convertXY2LonLat(*net.getNode(n).getCoord()))[::-1] for n in path], "explored": [list(net.convertXY2LonLat(*net.getNode(n).getCoord()))[::-1] for n in explored[::10]]}
-                stats[algo] = {"count": count, "dist": round(sum(G[path[i]][path[i+1]]['length'] for i in range(len(path)-1)), 2)}
-            
-            self.progress.emit(100)
-            for f in [osm, net_f]: 
-                if os.path.exists(f): os.remove(f)
-            self.finished.emit(json.dumps(map_data), stats)
-        except Exception as e: self.log.emit(f"Error: {str(e)}")
+                coords = []
+                dist = 0
+                for i in range(len(path)):
+                    lon, lat = net.convertXY2LonLat(*net.getNode(path[i]).getCoord())
+                    coords.append([lat, lon])
+                    if i < len(path)-1: dist += G[path[i]][path[i+1]]['length']
+                output[algo] = {"coords": coords, "count": count, "dist": dist}
 
-class App(QMainWindow):
+            if not output:
+                self.error.emit("No route possible between these road segments.")
+            else:
+                self.finished.emit(output)
+
+        except Exception as e:
+            self.error.emit(f"Error: {str(e)}")
+
+    def get_nearest_edge_node(self, net, pt):
+        # pt is [lat, lon]
+        x, y = net.convertLonLat2XY(pt[1], pt[0])
+        # Find edges within 150m of the click
+        nearby = net.getNeighboringEdges(x, y, 150)
+        if not nearby:
+            # Ultimate fallback to nearest raw node
+            return min(net.getNodes(), key=lambda n: (n.getCoord()[0]-x)**2 + (n.getCoord()[1]-y)**2).getID()
+        
+        # Sort by distance (nearby is list of (edge, distance))
+        nearby.sort(key=lambda x: x[1])
+        closest_edge = nearby[0][0]
+        return closest_edge.getToNode().getID()
+
+# --- GUI ---
+
+class MainWindow(QMainWindow):
     def __init__(self):
-        super().__init__(); self.setWindowTitle("AI Route Finder & PDF Reporter"); self.resize(1100, 850)
-        self.last_stats = None
-        main = QWidget(); self.setCentralWidget(main); layout = QVBoxLayout(main)
-        
-        btn_layout = QHBoxLayout()
-        self.calc_btn = QPushButton("Calculate Paths"); self.calc_btn.clicked.connect(self.run_process)
-        self.pdf_btn = QPushButton("Save PDF Report"); self.pdf_btn.setEnabled(False); self.pdf_btn.clicked.connect(self.create_pdf)
-        btn_layout.addWidget(self.calc_btn); btn_layout.addWidget(self.pdf_btn)
-        
-        self.pbar = QProgressBar(); self.pbar.hide()
-        
-        layout.addLayout(btn_layout); layout.addWidget(self.pbar)
-        
-        self.tabs = QTabWidget(); self.map = QWebEngineView(); self.map.setHtml(MAP_HTML)
-        self.chart = FigureCanvas(Figure(figsize=(8,6))); self.log = QTextEdit(readOnly=True); self.log.setMaximumHeight(80)
-        self.tabs.addTab(self.map, "Map"); self.tabs.addTab(self.chart, "Compare"); self.tabs.addTab(self.log, "Logs")
+        super().__init__()
+        self.setWindowTitle("Edge-Snapping AI Route Finder")
+        self.resize(1100, 850)
+
+        main = QWidget()
+        self.setCentralWidget(main)
+        layout = QVBoxLayout(main)
+
+        self.go_btn = QPushButton("Calculate Shortest Route (Snapping to Roads)")
+        self.go_btn.setStyleSheet("height: 40px; font-weight: bold; background: #2c3e50; color: white;")
+        self.go_btn.clicked.connect(self.run_logic)
+        layout.addWidget(self.go_btn)
+
+        self.tabs = QTabWidget()
+        self.map = QWebEngineView()
+        self.map.setHtml(MAP_HTML)
+        self.log = QTextEdit(readOnly=True)
+        self.log.setStyleSheet("background: #1a1a1a; color: #00ff00;")
+        self.chart = FigureCanvas(Figure(figsize=(8, 6)))
+
+        self.tabs.addTab(self.map, "Map View")
+        self.tabs.addTab(self.log, "Process Logs")
+        self.tabs.addTab(self.chart, "Performance Comparison")
         layout.addWidget(self.tabs)
 
-    def run_process(self): self.map.page().runJavaScript("getMapData()", self.start_worker)
+    def run_logic(self):
+        self.map.page().runJavaScript("getMapData()", self.start_worker)
+
     def start_worker(self, data):
-        if not data or "error" in data: return
-        self.calc_btn.setEnabled(False); self.pdf_btn.setEnabled(False)
-        self.pbar.show(); self.pbar.setValue(0)
+        if not data or "error" in data:
+            QMessageBox.warning(self, "Warning", data.get("error", "Invalid input"))
+            return
+        self.log.clear()
+        self.tabs.setCurrentIndex(1)
+        self.go_btn.setEnabled(False)
         self.worker = MapWorker(data)
-        self.worker.progress.connect(self.pbar.setValue)
         self.worker.log.connect(self.log.append)
-        self.worker.finished.connect(self.display)
+        self.worker.error.connect(self.on_error)
+        self.worker.finished.connect(self.on_finish)
         self.worker.start()
 
-    def display(self, m_json, stats):
-        self.calc_btn.setEnabled(True); self.pdf_btn.setEnabled(True); self.pbar.hide(); self.last_stats = stats
-        self.map.page().runJavaScript(f"drawResults({json.dumps(m_json)})")
-        
-        self.chart.figure.clear(); ax = self.chart.figure.subplots(2, 1); algos = list(stats.keys())
-        ax[0].bar(algos, [stats[a]['count'] for a in algos], color=['#3498db', '#2ecc71', '#e74c3c']); ax[0].set_title("Nodes Explored")
-        ax[1].bar(algos, [stats[a]['dist'] for a in algos], color=['#3498db', '#2ecc71', '#e74c3c']); ax[1].set_title("Distance (m)")
-        self.chart.figure.tight_layout(); self.chart.draw()
-        self.log.append("✅ Calculations Complete. Files Cleaned.")
+    def on_error(self, msg):
+        self.go_btn.setEnabled(True)
+        QMessageBox.critical(self, "Error", msg)
+        self.tabs.setCurrentIndex(0)
 
-    def create_pdf(self):
-        try:
-            filename = "Route_Analysis_Report.pdf"
-            self.chart.figure.savefig("temp_chart.png")
-            c = canvas.Canvas(filename, pagesize=letter)
-            c.setFont("Helvetica-Bold", 18); c.drawString(50, 750, "AI Route Analysis Report")
-            c.setFont("Helvetica", 10); c.drawString(50, 735, "Performance comparison for graph traversal algorithms")
-            c.drawImage("temp_chart.png", 50, 360, width=500, height=350)
-            y = 330
-            c.setFont("Helvetica-Bold", 12); c.drawString(50, y, "Results Summary:")
-            c.setFont("Helvetica", 11)
-            for algo, data in self.last_stats.items():
-                y -= 20
-                c.drawString(60, y, f"• {algo}: {data['count']} nodes explored | Final Distance: {data['dist']}m")
-            c.save()
-            if os.path.exists("temp_chart.png"): os.remove("temp_chart.png")
-            self.log.append(f"📄 Report saved to: {os.path.abspath(filename)}")
-            QMessageBox.information(self, "Success", f"Report saved as {filename}")
-        except Exception as e: QMessageBox.critical(self, "Error", f"Could not create PDF: {e}")
+    def on_finish(self, res):
+        self.go_btn.setEnabled(True)
+        # Draw on map
+        paths = {k: v['coords'] for k, v in res.items()}
+        self.map.page().runJavaScript(f"drawPaths({json.dumps(paths)})")
+        
+        # Update Chart
+        self.chart.figure.clear()
+        ax1, ax2 = self.chart.figure.subplots(2, 1)
+        names = list(res.keys())
+        counts = [res[n]['count'] for n in names]
+        dists = [res[n]['dist'] for n in names]
+        
+        ax1.bar(names, counts, color=['#3498db', '#2ecc71', '#e74c3c'])
+        ax1.set_title("Algorithm Efficiency (Nodes Expanded)")
+        ax2.bar(names, dists, color=['#3498db', '#2ecc71', '#e74c3c'])
+        ax2.set_title("Total Travel Distance (m)")
+        
+        self.chart.figure.tight_layout()
+        self.chart.draw()
+        self.tabs.setCurrentIndex(0)
 
 if __name__ == "__main__":
-    q = QApplication(sys.argv); w = App(); w.show(); sys.exit(q.exec_())
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec_())
