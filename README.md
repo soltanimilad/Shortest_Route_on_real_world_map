@@ -1,4 +1,4 @@
-AI Route Finder Pro
+Shortest Path finder and Algorithms Benchmark
 
 An interactive desktop application for comparing classical and heuristic search algorithms on real-world road networks using OpenStreetMap, SUMO, and PyQt5.
 
